@@ -5,9 +5,9 @@ use std::process::Command;
 use crate::error::{Error, Result};
 
 pub struct Workspace {
+    pub git_root: PathBuf,
     pub taskdown_dir: PathBuf,
     pub tasks_path: PathBuf,
-    pub config_path: PathBuf,
     pub lock_path: PathBuf,
 }
 
@@ -39,8 +39,8 @@ impl Workspace {
         let git_root = PathBuf::from(git_root);
         let taskdown_dir = git_root.join(".taskdown");
         Ok(Self {
-            tasks_path: taskdown_dir.join("tasks.md"),
-            config_path: taskdown_dir.join("config.toml"),
+            git_root: git_root.clone(),
+            tasks_path: git_root.join("TODO.md"),
             lock_path: taskdown_dir.join(".lock"),
             taskdown_dir,
         })

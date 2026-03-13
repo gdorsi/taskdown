@@ -4,7 +4,6 @@ use std::str::FromStr;
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
-use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Priority {
@@ -102,7 +101,7 @@ pub struct Annotation {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Task {
-    pub uuid: Uuid,
+    pub id: String,
     pub description: String,
     pub status: TaskStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -151,6 +150,7 @@ pub struct Task {
 
 impl Task {
     pub fn new(
+        id: String,
         description: String,
         project: Option<String>,
         priority: Option<Priority>,
@@ -161,7 +161,7 @@ impl Task {
         now: OffsetDateTime,
     ) -> Self {
         let mut task = Self {
-            uuid: Uuid::new_v4(),
+            id,
             description,
             status: TaskStatus::Pending,
             project,
@@ -209,9 +209,8 @@ impl Task {
         self.modified = now;
     }
 
-    pub fn short_id(&self) -> String {
-        let mut buffer = Uuid::encode_buffer();
-        self.uuid.hyphenated().encode_lower(&mut buffer)[..8].to_string()
+    pub fn short_id(&self) -> &str {
+        &self.id
     }
 
     pub fn add_tag(&mut self, tag: String) {
@@ -320,7 +319,7 @@ pub fn compare_for_view(left: &Task, right: &Task) -> Ordering {
         .cmp(&due_sort_key(right))
         .then_with(|| priority_rank(left).cmp(&priority_rank(right)))
         .then_with(|| left.entry.cmp(&right.entry))
-        .then_with(|| left.uuid.cmp(&right.uuid))
+        .then_with(|| left.id.cmp(&right.id))
 }
 
 fn due_sort_key(task: &Task) -> (bool, Option<OffsetDateTime>) {
@@ -344,6 +343,7 @@ mod tests {
     #[test]
     fn waiting_tasks_normalize_back_to_pending() {
         let mut task = Task::new(
+            "11111111".to_string(),
             "example".to_string(),
             None,
             None,

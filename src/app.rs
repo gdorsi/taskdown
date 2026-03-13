@@ -53,8 +53,9 @@ fn command_init() -> Result<()> {
     let _lock = workspace.acquire_lock()?;
     storage::init_files(&workspace)?;
     println!(
-        "Initialized taskdown in {}",
-        workspace.taskdown_dir.display()
+        "Initialized taskdown in {} with {}",
+        workspace.git_root.display(),
+        workspace.tasks_path.display()
     );
     Ok(())
 }
@@ -68,6 +69,7 @@ fn command_add(args: AddArgs) -> Result<()> {
     state.normalize(now);
 
     let task = Task::new(
+        state.allocate_task_id(),
         join_words(args.description),
         args.project,
         args.priority,
@@ -77,11 +79,13 @@ fn command_add(args: AddArgs) -> Result<()> {
         parse_optional(args.scheduled.as_deref(), now)?,
         now,
     );
-    let short_id = task.short_id();
-    let description = task.description.clone();
     state.tasks.push(task);
     storage::save(&workspace, &state)?;
-    println!("Added {short_id} {description}");
+    let added = state
+        .tasks
+        .last()
+        .ok_or_else(|| Error::Validation("task was not persisted".to_string()))?;
+    println!("Added {} {}", added.short_id(), added.description);
     Ok(())
 }
 
@@ -159,9 +163,8 @@ fn command_modify(args: ModifyArgs) -> Result<()> {
     }
     task.reconcile_wait(now);
     task.touch(now);
-    let short_id = task.short_id();
     storage::save(&workspace, &state)?;
-    println!("Modified {short_id}");
+    println!("Modified {}", state.tasks[index].short_id());
     Ok(())
 }
 
@@ -174,11 +177,9 @@ fn command_transition(args: SelectManyArgs, status: TaskStatus) -> Result<()> {
     state.normalize(now);
 
     let mut selectors = Vec::new();
-    let mut seen = std::collections::HashSet::new();
     for selector in &args.selectors {
         let index = state.find_task_index(selector)?;
-        let uuid = state.tasks[index].uuid;
-        if seen.insert(uuid) {
+        if !selectors.contains(&index) {
             selectors.push(index);
         }
     }
@@ -232,9 +233,8 @@ fn command_start(args: SelectOneArgs) -> Result<()> {
 
     task.start = Some(now);
     task.touch(now);
-    let short_id = task.short_id();
     storage::save(&workspace, &state)?;
-    println!("Started {short_id}");
+    println!("Started {}", state.tasks[index].short_id());
     Ok(())
 }
 
@@ -254,9 +254,8 @@ fn command_stop(args: SelectOneArgs) -> Result<()> {
 
     task.start = None;
     task.touch(now);
-    let short_id = task.short_id();
     storage::save(&workspace, &state)?;
-    println!("Stopped {short_id}");
+    println!("Stopped {}", state.tasks[index].short_id());
     Ok(())
 }
 
@@ -270,9 +269,8 @@ fn command_annotate(args: AnnotateArgs) -> Result<()> {
     let index = state.find_task_index(&args.selector)?;
     let task = &mut state.tasks[index];
     task.annotate(join_words(args.text), now);
-    let short_id = task.short_id();
     storage::save(&workspace, &state)?;
-    println!("Annotated {short_id}");
+    println!("Annotated {}", state.tasks[index].short_id());
     Ok(())
 }
 

@@ -19,7 +19,7 @@ pub fn render_tasks(tasks: &[&Task]) -> String {
         .iter()
         .map(|task| {
             vec![
-                task.short_id(),
+                task.short_id().to_string(),
                 task.status.to_string(),
                 task.priority
                     .map(|value| value.to_string())

@@ -46,11 +46,7 @@ impl TestRepo {
     }
 
     fn tasks_path(&self) -> PathBuf {
-        self.root.join(".taskdown/tasks.md")
-    }
-
-    fn config_path(&self) -> PathBuf {
-        self.root.join(".taskdown/config.toml")
+        self.root.join("TODO.md")
     }
 
     fn read_tasks(&self) -> String {
@@ -64,10 +60,10 @@ fn init_creates_canonical_storage_files() {
     repo.run(&["init"]).success();
 
     assert!(repo.tasks_path().exists());
-    assert!(repo.config_path().exists());
+    assert!(!repo.root.join(".taskdown/config.toml").exists());
     let tasks = repo.read_tasks();
-    assert!(tasks.starts_with("# Taskdown\n<!-- taskdown: schema=1 -->\n\n## Active\n\n| UUID |"));
-    assert!(tasks.contains("\n## Archive\n\n| UUID |"));
+    assert!(tasks.starts_with("# Taskdown\n<!-- taskdown: schema=1 -->\n\n## Active\n\n| ID "));
+    assert!(tasks.contains("\n## Archive\n\n| ID "));
 }
 
 #[test]
@@ -90,6 +86,7 @@ fn add_bootstraps_storage_and_exports_json() {
     .stdout(predicate::str::contains("Added"));
 
     assert!(repo.tasks_path().exists());
+    assert!(!repo.root.join(".taskdown/config.toml").exists());
     repo.run(&["list"])
         .success()
         .stdout(predicate::str::contains("Write docs"));
@@ -131,18 +128,18 @@ fn modify_start_stop_done_delete_and_archive_flow() {
         .output()
         .unwrap();
     let json: Value = serde_json::from_slice(&export_output.stdout).unwrap();
-    let first_uuid = json.as_array().unwrap()[0]["uuid"]
+    let first_id = json.as_array().unwrap()[0]["id"]
         .as_str()
         .unwrap()
         .to_string();
-    let second_uuid = json.as_array().unwrap()[1]["uuid"]
+    let second_id = json.as_array().unwrap()[1]["id"]
         .as_str()
         .unwrap()
         .to_string();
 
     repo.run(&[
         "modify",
-        &first_uuid[..8],
+        &first_id,
         "--project",
         "release",
         "--priority",
@@ -153,12 +150,12 @@ fn modify_start_stop_done_delete_and_archive_flow() {
         "eod",
     ])
     .success();
-    repo.run(&["annotate", &first_uuid[..8], "note", "with", "details"])
+    repo.run(&["annotate", &first_id, "note", "with", "details"])
         .success();
-    repo.run(&["start", &first_uuid[..8]]).success();
-    repo.run(&["stop", &first_uuid[..8]]).success();
-    repo.run(&["done", &first_uuid[..8]]).success();
-    repo.run(&["delete", &second_uuid[..8]]).success();
+    repo.run(&["start", &first_id]).success();
+    repo.run(&["stop", &first_id]).success();
+    repo.run(&["done", &first_id]).success();
+    repo.run(&["delete", &second_id]).success();
 
     repo.run(&["list"])
         .success()
@@ -212,14 +209,13 @@ fn next_hides_waiting_tasks_and_limits_results() {
 fn ambiguous_uuid_prefix_is_reported() {
     let repo = TestRepo::new();
     fs::create_dir_all(repo.root.join(".taskdown")).unwrap();
-    fs::write(repo.config_path(), "schema = 1\n").unwrap();
     fs::write(
         repo.tasks_path(),
-        "# Taskdown\n<!-- taskdown: schema=1 -->\n\n## Active\n\n| UUID | Description | Status | Project | Priority | Tags | Due | Wait | Scheduled | Start | Entry | Modified | End | Annotations |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n| 11111111-1111-1111-1111-111111111111 | one | pending |  |  | [] |  |  |  |  | 2026-03-13T10:00:00Z | 2026-03-13T10:00:00Z |  | [] |\n| 11111112-1111-1111-1111-111111111111 | two | pending |  |  | [] |  |  |  |  | 2026-03-13T10:00:00Z | 2026-03-13T10:00:00Z |  | [] |\n\n## Archive\n\n| UUID | Description | Status | Project | Priority | Tags | Due | Wait | Scheduled | Start | Entry | Modified | End | Annotations |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n",
+        "# Taskdown\n<!-- taskdown: schema=1 -->\n\n## Active\n\n| ID       | Description | Status  | Project | Priority | Tags | Due | Wait | Scheduled | Start | Entry                | Modified             | End | Annotations |\n| -------- | ----------- | ------- | ------- | -------- | ---- | --- | ---- | --------- | ----- | -------------------- | -------------------- | --- | ----------- |\n| abcdef11 | one         | pending |         |          | []   |     |      |           |       | 2026-03-13T10:00:00Z | 2026-03-13T10:00:00Z |     | []          |\n| abcdef12 | two         | pending |         |          | []   |     |      |           |       | 2026-03-13T10:00:00Z | 2026-03-13T10:00:00Z |     | []          |\n\n## Archive\n\n| ID | Description | Status | Project | Priority | Tags | Due | Wait | Scheduled | Start | Entry | Modified | End | Annotations |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n",
     )
     .unwrap();
 
-    repo.run(&["done", "1111111"])
+    repo.run(&["done", "abcdef1"])
         .failure()
         .stderr(predicate::str::contains("ambiguous"));
 }

@@ -11,17 +11,28 @@ use crate::dates::{format_storage, parse_storage};
 use crate::error::{Error, Result};
 use crate::model::{Priority, Task};
 use crate::repo::Workspace;
-
-pub const CONFIG_TOML: &str = "schema = 1\n";
 const TITLE: &str = "# Taskdown";
 const SCHEMA: &str = "<!-- taskdown: schema=1 -->";
 const ACTIVE_HEADING: &str = "## Active";
 const ARCHIVE_HEADING: &str = "## Archive";
-const HEADER_ROW: &str = "| UUID | Description | Status | Project | Priority | Tags | Due | Wait | Scheduled | Start | Entry | Modified | End | Annotations |";
-const SEPARATOR_ROW: &str =
-    "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |";
 
 const COLUMNS: [&str; 14] = [
+    "ID",
+    "Description",
+    "Status",
+    "Project",
+    "Priority",
+    "Tags",
+    "Due",
+    "Wait",
+    "Scheduled",
+    "Start",
+    "Entry",
+    "Modified",
+    "End",
+    "Annotations",
+];
+const LEGACY_COLUMNS: [&str; 14] = [
     "UUID",
     "Description",
     "Status",
@@ -54,13 +65,23 @@ impl TaskState {
         }
     }
 
+    pub fn allocate_task_id(&self) -> String {
+        loop {
+            let mut buffer = Uuid::encode_buffer();
+            let encoded = Uuid::new_v4().simple().encode_lower(&mut buffer);
+            let candidate = encoded[..8].to_string();
+            if self.tasks.iter().all(|task| task.id != candidate) {
+                return candidate;
+            }
+        }
+    }
+
     pub fn find_task_index(&self, selector: &str) -> Result<usize> {
+        let selector = normalize_task_id(selector);
         let mut matches = Vec::new();
         for (index, task) in self.tasks.iter().enumerate() {
-            let mut buffer = Uuid::encode_buffer();
-            let uuid = task.uuid.hyphenated().encode_lower(&mut buffer);
-            if uuid.starts_with(selector) {
-                matches.push((index, task.short_id()));
+            if task.id.starts_with(&selector) {
+                matches.push((index, task.short_id().to_string()));
             }
         }
 
@@ -77,9 +98,6 @@ impl TaskState {
 
 pub fn init_files(workspace: &Workspace) -> Result<()> {
     workspace.ensure_dir()?;
-    if !workspace.config_path.exists() {
-        write_string_atomically(&workspace.config_path, CONFIG_TOML)?;
-    }
     if !workspace.tasks_path.exists() {
         write_string_atomically(&workspace.tasks_path, &serialize(&TaskState::empty())?)?;
     }
@@ -99,6 +117,19 @@ pub fn save(workspace: &Workspace, state: &TaskState) -> Result<()> {
 }
 
 fn serialize(state: &TaskState) -> Result<String> {
+    let active_rows: Result<Vec<Vec<String>>> = state
+        .tasks
+        .iter()
+        .filter(|task| !task.is_archived())
+        .map(serialize_row)
+        .collect();
+    let archive_rows: Result<Vec<Vec<String>>> = state
+        .tasks
+        .iter()
+        .filter(|task| task.is_archived())
+        .map(serialize_row)
+        .collect();
+
     let mut output = String::new();
     output.push_str(TITLE);
     output.push('\n');
@@ -106,28 +137,12 @@ fn serialize(state: &TaskState) -> Result<String> {
     output.push_str("\n\n");
     output.push_str(ACTIVE_HEADING);
     output.push_str("\n\n");
-    output.push_str(HEADER_ROW);
-    output.push('\n');
-    output.push_str(SEPARATOR_ROW);
-    output.push('\n');
-
-    for task in state.tasks.iter().filter(|task| !task.is_archived()) {
-        output.push_str(&serialize_row(task)?);
-        output.push('\n');
-    }
+    output.push_str(&render_table(&active_rows?)?);
 
     output.push('\n');
     output.push_str(ARCHIVE_HEADING);
     output.push_str("\n\n");
-    output.push_str(HEADER_ROW);
-    output.push('\n');
-    output.push_str(SEPARATOR_ROW);
-    output.push('\n');
-
-    for task in state.tasks.iter().filter(|task| task.is_archived()) {
-        output.push_str(&serialize_row(task)?);
-        output.push('\n');
-    }
+    output.push_str(&render_table(&archive_rows?)?);
 
     Ok(output)
 }
@@ -164,20 +179,20 @@ fn parse(content: &str) -> Result<TaskState> {
     let mut tasks = Vec::with_capacity(active_rows.len() + archive_rows.len());
     for row in active_rows {
         let task = parse_row(&row, false)?;
-        if !seen.insert(task.uuid) {
+        if !seen.insert(task.id.clone()) {
             return Err(Error::Storage(format!(
-                "duplicate UUID found: {}",
-                task.uuid
+                "duplicate task ID found: {}",
+                task.id
             )));
         }
         tasks.push(task);
     }
     for row in archive_rows {
         let task = parse_row(&row, true)?;
-        if !seen.insert(task.uuid) {
+        if !seen.insert(task.id.clone()) {
             return Err(Error::Storage(format!(
-                "duplicate UUID found: {}",
-                task.uuid
+                "duplicate task ID found: {}",
+                task.id
             )));
         }
         tasks.push(task);
@@ -207,7 +222,8 @@ fn parse_table_header(lines: &[&str], index: &mut usize) -> Result<()> {
         .get(*index)
         .copied()
         .ok_or_else(|| Error::Storage("missing table header".to_string()))?;
-    if split_row(header)? != COLUMNS {
+    let header_cells = split_row(header)?;
+    if header_cells != COLUMNS && header_cells != LEGACY_COLUMNS {
         return Err(Error::Storage("unexpected table header".to_string()));
     }
     *index += 1;
@@ -216,7 +232,7 @@ fn parse_table_header(lines: &[&str], index: &mut usize) -> Result<()> {
         .get(*index)
         .copied()
         .ok_or_else(|| Error::Storage("missing table separator".to_string()))?;
-    if separator != SEPARATOR_ROW {
+    if !is_separator_row(&split_row(separator)?) {
         return Err(Error::Storage("unexpected table separator".to_string()));
     }
     *index += 1;
@@ -315,20 +331,19 @@ fn parse_row(cells: &[String], archived_table: bool) -> Result<Task> {
         )));
     }
 
-    let uuid = Uuid::parse_str(&cells[0])
-        .map_err(|_| Error::Storage(format!("invalid UUID: {}", cells[0])))?;
+    let id = parse_task_id(&cells[0])?;
     let status: crate::model::TaskStatus = cells[2]
         .parse()
         .map_err(|_| Error::Storage(format!("invalid status: {}", cells[2])))?;
     if archived_table != status.is_archived() {
         return Err(Error::Storage(format!(
             "task {} is in the wrong section for status {}",
-            uuid, status
+            id, status
         )));
     }
 
     let task = Task {
-        uuid,
+        id,
         description: required(&cells[1], "Description")?.to_string(),
         status,
         project: optional_string(&cells[3]),
@@ -347,7 +362,7 @@ fn parse_row(cells: &[String], archived_table: bool) -> Result<Task> {
     if task.status.is_archived() && task.end.is_none() {
         return Err(Error::Storage(format!(
             "archived task {} is missing end",
-            task.uuid
+            task.id
         )));
     }
 
@@ -392,7 +407,7 @@ where
     serde_json::from_str(value).map_err(Error::Json)
 }
 
-fn serialize_row(task: &Task) -> Result<String> {
+fn serialize_row(task: &Task) -> Result<Vec<String>> {
     let tags = if task.tags.is_empty() {
         String::new()
     } else {
@@ -403,33 +418,24 @@ fn serialize_row(task: &Task) -> Result<String> {
     } else {
         serde_json::to_string(&task.annotations)?
     };
-    let cells = [
-        task.uuid.to_string(),
-        task.description.clone(),
+    Ok(vec![
+        escape_cell(&task.id),
+        escape_cell(&task.description),
         task.status.to_string(),
-        task.project.clone().unwrap_or_default(),
+        escape_cell(task.project.as_deref().unwrap_or("")),
         task.priority
             .map(|value| value.to_string())
             .unwrap_or_default(),
-        tags,
-        optional_storage(task.due)?,
-        optional_storage(task.wait)?,
-        optional_storage(task.scheduled)?,
-        optional_storage(task.start)?,
-        format_storage(task.entry)?,
-        format_storage(task.modified)?,
-        optional_storage(task.end)?,
-        annotations,
-    ];
-
-    Ok(format!(
-        "| {} |",
-        cells
-            .iter()
-            .map(|cell| escape_cell(cell))
-            .collect::<Vec<_>>()
-            .join(" | ")
-    ))
+        escape_cell(&tags),
+        escape_cell(&optional_storage(task.due)?),
+        escape_cell(&optional_storage(task.wait)?),
+        escape_cell(&optional_storage(task.scheduled)?),
+        escape_cell(&optional_storage(task.start)?),
+        escape_cell(&format_storage(task.entry)?),
+        escape_cell(&format_storage(task.modified)?),
+        escape_cell(&optional_storage(task.end)?),
+        escape_cell(&annotations),
+    ])
 }
 
 fn optional_storage(value: Option<OffsetDateTime>) -> Result<String> {
@@ -441,6 +447,105 @@ fn optional_storage(value: Option<OffsetDateTime>) -> Result<String> {
 
 fn write_string_atomically(path: &Path, contents: &str) -> Result<()> {
     write_string_atomically_inner(path, contents, || Ok(()))
+}
+
+fn render_table(rows: &[Vec<String>]) -> Result<String> {
+    let widths = column_widths(rows)?;
+    let mut output = String::new();
+    output.push_str(&render_padded_row(&COLUMNS, &widths)?);
+    output.push('\n');
+    output.push_str(&render_separator_row(&widths));
+    output.push('\n');
+    for row in rows {
+        output.push_str(&render_padded_row(row, &widths)?);
+        output.push('\n');
+    }
+    Ok(output)
+}
+
+fn column_widths(rows: &[Vec<String>]) -> Result<Vec<usize>> {
+    let mut widths = COLUMNS
+        .iter()
+        .map(|header| header.len())
+        .collect::<Vec<_>>();
+    for row in rows {
+        if row.len() != COLUMNS.len() {
+            return Err(Error::Storage(
+                "row has unexpected number of columns".to_string(),
+            ));
+        }
+        for (index, cell) in row.iter().enumerate() {
+            widths[index] = widths[index].max(cell.len());
+        }
+    }
+    Ok(widths)
+}
+
+fn render_padded_row<S>(cells: &[S], widths: &[usize]) -> Result<String>
+where
+    S: AsRef<str>,
+{
+    if cells.len() != widths.len() {
+        return Err(Error::Storage("row width mismatch".to_string()));
+    }
+
+    let mut row = String::new();
+    row.push('|');
+    for (index, cell) in cells.iter().enumerate() {
+        row.push(' ');
+        let cell = cell.as_ref();
+        row.push_str(cell);
+        row.push_str(&" ".repeat(widths[index].saturating_sub(cell.len())));
+        row.push(' ');
+        row.push('|');
+    }
+    Ok(row)
+}
+
+fn render_separator_row(widths: &[usize]) -> String {
+    let mut row = String::new();
+    row.push('|');
+    for width in widths {
+        row.push(' ');
+        row.push_str(&"-".repeat((*width).max(3)));
+        row.push(' ');
+        row.push('|');
+    }
+    row
+}
+
+fn is_separator_row(cells: &[String]) -> bool {
+    cells.len() == COLUMNS.len()
+        && cells
+            .iter()
+            .all(|cell| cell.len() >= 3 && cell.chars().all(|character| character == '-'))
+}
+
+fn parse_task_id(value: &str) -> Result<String> {
+    let normalized = normalize_task_id(value);
+    if normalized.len() != 8
+        || !normalized
+            .chars()
+            .all(|character| character.is_ascii_hexdigit())
+    {
+        return Err(Error::Storage(format!("invalid task ID: {value}")));
+    }
+    Ok(normalized)
+}
+
+fn normalize_task_id(value: &str) -> String {
+    let trimmed = value.trim();
+    let candidate = if trimmed.len() >= 8
+        && trimmed.as_bytes().get(8) == Some(&b'-')
+        && trimmed[..8]
+            .chars()
+            .all(|character| character.is_ascii_hexdigit())
+    {
+        &trimmed[..8]
+    } else {
+        trimmed
+    };
+    candidate.to_ascii_lowercase()
 }
 
 fn write_string_atomically_inner<F>(path: &Path, contents: &str, before_persist: F) -> Result<()>
@@ -472,7 +577,7 @@ mod tests {
         TaskState {
             tasks: vec![
                 Task {
-                    uuid: Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap(),
+                    id: "11111111".to_string(),
                     description: "Fix parser | and slashes".to_string(),
                     status: TaskStatus::Pending,
                     project: Some("core".to_string()),
@@ -491,7 +596,7 @@ mod tests {
                     }],
                 },
                 Task {
-                    uuid: Uuid::parse_str("22222222-2222-2222-2222-222222222222").unwrap(),
+                    id: "22222222".to_string(),
                     description: "Archived".to_string(),
                     status: TaskStatus::Completed,
                     project: None,
@@ -528,12 +633,46 @@ mod tests {
     #[test]
     fn atomic_writer_leaves_original_file_on_failure() {
         let tempdir = tempfile::tempdir().unwrap();
-        let path = tempdir.path().join("tasks.md");
+        let path = tempdir.path().join("TODO.md");
         fs::write(&path, "original").unwrap();
         let result = write_string_atomically_inner(&path, "new", || {
             Err(Error::Validation("boom".to_string()))
         });
         assert!(result.is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "original");
+    }
+
+    #[test]
+    fn serialization_uses_aligned_markdown_columns() {
+        let serialized = serialize(&sample_state()).unwrap();
+        let lines = serialized.lines().collect::<Vec<_>>();
+        let header_positions = pipe_positions(lines[5]);
+        assert_eq!(header_positions, pipe_positions(lines[6]));
+        assert_eq!(header_positions, pipe_positions(lines[7]));
+        assert!(lines[5].starts_with("| ID       | Description"));
+        assert!(lines[6].starts_with("| -------- | -----------"));
+        assert!(lines[7].starts_with("| 11111111 | Fix parser \\| and slashes |"));
+    }
+
+    #[test]
+    fn legacy_full_uuid_is_normalized_to_short_id() {
+        let content = "# Taskdown\n<!-- taskdown: schema=1 -->\n\n## Active\n\n| UUID | Description | Status | Project | Priority | Tags | Due | Wait | Scheduled | Start | Entry | Modified | End | Annotations |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n| 11111111-1111-1111-1111-111111111111 | one | pending |  |  | [] |  |  |  |  | 2026-03-13T10:00:00Z | 2026-03-13T10:00:00Z |  | [] |\n\n## Archive\n\n| UUID | Description | Status | Project | Priority | Tags | Due | Wait | Scheduled | Start | Entry | Modified | End | Annotations |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n";
+        let parsed = parse(content).unwrap();
+        assert_eq!(parsed.tasks[0].id, "11111111");
+        let serialized = serialize(&parsed).unwrap();
+        assert!(serialized.contains("| ID       |"));
+        assert!(serialized.contains("| 11111111 |"));
+    }
+
+    fn pipe_positions(line: &str) -> Vec<usize> {
+        let bytes = line.as_bytes();
+        bytes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, byte)| {
+                (*byte == b'|' && count_backslashes(bytes, index).is_multiple_of(2))
+                    .then_some(index)
+            })
+            .collect()
     }
 }
